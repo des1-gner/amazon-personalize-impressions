@@ -1,0 +1,367 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "4271b354-999e-4e0e-b8ca-8a12ef9cbaac",
+   "metadata": {},
+   "source": [
+    "# Minimal example for getting confidence scores for recommendations via the API, and using impressions for exploration (both implicit and explicit)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "20c2ca19-5105-4cbe-895d-a2ef9faef809",
+   "metadata": {},
+   "source": [
+    "To run this notebook, you need to have run the previous notebooks, News_01_Data_Layer.ipynb, and News_02_Training_Layer.ipynb, News_03_Inference_Layer.ipynb (https://github.com/aws-samples/amazon-personalize-immersion-day/blob/a5987037ce38dd34d8bfb79d15dd9bac08d5ad61/NewsPublishing/News_03_Inference_Layer.ipynb) where you created a dataset and imported interaction, item, and user metadata data into Amazon Personalize, created recommenders, solutions, and campaigns."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "45541681-5c4c-4043-b386-4f55272adc09",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "/home/ec2-user/anaconda3/envs/python3/lib/python3.10/site-packages/pandas/core/computation/expressions.py:21: UserWarning: Pandas requires version '2.8.4' or newer of 'numexpr' (version '2.7.3' currently installed).\n",
+      "  from pandas.core.computation.check import NUMEXPR_INSTALLED\n"
+     ]
+    }
+   ],
+   "source": [
+    "import time\n",
+    "from time import sleep\n",
+    "import json\n",
+    "from datetime import datetime\n",
+    "import uuid\n",
+    "import random\n",
+    "import boto3\n",
+    "import pandas as pd\n",
+    "\n",
+    "pd.set_option('max_colwidth', 3000) # allows us to see more text for our news articles"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "a4022af2-1669-446c-b656-54e42d4933fb",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "#retrieves previously stored variables \n",
+    "%store -r"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 3,
+   "id": "e49ee039-89a0-4f59-afd1-48e23673e712",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "personalize = boto3.client('personalize')\n",
+    "personalize_runtime = boto3.client('personalize-runtime')\n",
+    "\n",
+    "# Establish a connection to Personalize's event streaming\n",
+    "personalize_events = boto3.client(service_name='personalize-events')"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "ae542f14-b86e-4ef6-970f-0fd9f07a440d",
+   "metadata": {},
+   "source": [
+    "### Select a User\n",
+    "\n",
+    "We'll just pick a random user for simplicity. Feel free to change the `user_id` below and execute the following cells with a different user to get a sense for how the recommendations change.\n",
+    "\n",
+    "#### Sample User ID's\n",
+    " -8845298781299428018\n",
+    " -1032019229384696495\n",
+    " -1130272294246983140\n",
+    " 344280948527967603\n",
+    " -445337111692715325"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 4,
+   "id": "18ec3d53-de0a-4c7c-8fca-e711aab1e06d",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "sample_user = str(-1032019229384696495)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 5,
+   "id": "de674152-15bf-46c1-982e-28bab56cdd88",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "\n",
+      "The the Event Tracker with event_tracker_name news-event-tracker already exists\n",
+      "\n",
+      "We will be using the existing Event Tracker with event_tracker_arn = arn:aws:personalize:us-east-1:<your-aws-account-id>:event-tracker/367730d3\n",
+      "\n",
+      "And tracking_id = 8f7e90e5-5aa0-4800-8ed7-670fd366c2ea\n"
+     ]
+    }
+   ],
+   "source": [
+    "event_tracker_name = 'news-event-tracker'\n",
+    "\n",
+    "def mask_arn(arn):\n",
+    "    \"\"\"Mask the account ID in ARN for public sharing\"\"\"\n",
+    "    if arn and ':' in arn:\n",
+    "        parts = arn.split(':')\n",
+    "        if len(parts) >= 5:\n",
+    "            parts[4] = '<your-aws-account-id>'  # Mask account ID\n",
+    "            return ':'.join(parts)\n",
+    "    return arn\n",
+    "\n",
+    "try: \n",
+    "    create_event_tracker_response = personalize.create_event_tracker(\n",
+    "        name = event_tracker_name,\n",
+    "        datasetGroupArn=workshop_dataset_group_arn\n",
+    "        )\n",
+    "    event_tracker_arn = create_event_tracker_response['eventTrackerArn']\n",
+    "    \n",
+    "    # Mask the response for printing\n",
+    "    masked_response = create_event_tracker_response.copy()\n",
+    "    masked_response['eventTrackerArn'] = mask_arn(masked_response['eventTrackerArn'])\n",
+    "    print(json.dumps(masked_response, indent=2))\n",
+    "    \n",
+    "    print ('\\nCreating the event_tracker with event_tracker_arn = {}'.format(mask_arn(event_tracker_arn)))\n",
+    "    tracking_id = create_event_tracker_response['trackingId']\n",
+    "    print ('\\nAnd trackingId = {}'.format(tracking_id))\n",
+    "\n",
+    "except personalize.exceptions.ResourceAlreadyExistsException as e:\n",
+    "    event_tracker_list = personalize.list_event_trackers( \n",
+    "        datasetGroupArn= workshop_dataset_group_arn\n",
+    "    )['eventTrackers']\n",
+    "    \n",
+    "    event_tracker_arn = event_tracker_list[0]['eventTrackerArn']\n",
+    "    \n",
+    "    describe_event_tracker_response = personalize.describe_event_tracker(\n",
+    "        eventTrackerArn=event_tracker_arn\n",
+    "    )\n",
+    "    tracking_id = describe_event_tracker_response['eventTracker']['trackingId']\n",
+    "    \n",
+    "    print ('\\nThe the Event Tracker with event_tracker_name {} already exists'.format(event_tracker_name))\n",
+    "    print ('\\nWe will be using the existing Event Tracker with event_tracker_arn = {}'.format(mask_arn(event_tracker_arn)))\n",
+    "    print ('\\nAnd tracking_id = {}'.format(tracking_id))"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 9,
+   "id": "d676309c-d872-49a2-8c67-cb241f6b52f1",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "Top 5 Recommendations with Confidence Scores:\n",
+      "1. Item ID: -2402288292108892893, Confidence Score: 0.154204\n",
+      "2. Item ID: -8627051188605351707, Confidence Score: 0.143493\n",
+      "3. Item ID: 2277184202014276839, Confidence Score: 0.093071\n",
+      "4. Item ID: 8729086959762650511, Confidence Score: 0.083698\n",
+      "5. Item ID: -6623581327558800021, Confidence Score: 0.079513\n"
+     ]
+    }
+   ],
+   "source": [
+    "# Get recommendations with confidence scores\n",
+    "response = personalize_runtime.get_recommendations(\n",
+    "    campaignArn=workshop_userpersonalization_campaign_arn,\n",
+    "    userId=sample_user,\n",
+    "    numResults=5\n",
+    ")\n",
+    "\n",
+    "# Extract recommendations with confidence scores\n",
+    "recommendations = []\n",
+    "for item in response['itemList']:\n",
+    "    recommendations.append({\n",
+    "        'itemId': item['itemId'],\n",
+    "        'confidence_score': item['score']\n",
+    "    })\n",
+    "\n",
+    "print(\"Top 5 Recommendations with Confidence Scores:\")\n",
+    "for i, rec in enumerate(recommendations, 1):\n",
+    "    print(f\"{i}. Item ID: {rec['itemId']}, Confidence Score: {rec['confidence_score']:.6f}\")"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 7,
+   "id": "b770c240-a600-48f1-bb5f-4d0eddfd1769",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "Recommended items to use as impressions: ['-6623581327558800021', '8729086959762650511', '-6340141548068597572', '-8627051188605351707', '8153556216916362816']\n",
+      "Recommendation ID: RID-ef-45eb-909a-f364fc7df634-CID-f2b788\n",
+      "Sent event with implicit impressions (recommendationId)\n",
+      "Sent event with explicit impressions\n",
+      "Sent additional events with explicit impressions\n"
+     ]
+    }
+   ],
+   "source": [
+    "# First, let's get some recommendations to use as impressions\n",
+    "get_recommendations_response = personalize_runtime.get_recommendations(\n",
+    "    campaignArn=workshop_userpersonalization_campaign_arn,\n",
+    "    userId=sample_user,\n",
+    "    numResults=10  # Get more items to use as impressions\n",
+    ")\n",
+    "\n",
+    "# Extract the recommended item IDs to use as impressions\n",
+    "recommended_items = [item['itemId'] for item in get_recommendations_response['itemList']]\n",
+    "recommendation_id = get_recommendations_response['recommendationId']\n",
+    "\n",
+    "print(f\"Recommended items to use as impressions: {recommended_items[:5]}\")\n",
+    "print(f\"Recommendation ID: {recommendation_id}\")\n",
+    "\n",
+    "# Now send interaction events with impressions data\n",
+    "current_timestamp = int(time.time())\n",
+    "\n",
+    "# Method 1: Using implicit impressions (with recommendationId)\n",
+    "response_implicit = personalize_events.put_events(\n",
+    "    trackingId=tracking_id,\n",
+    "    userId=sample_user,\n",
+    "    sessionId='session_with_impressions_1',\n",
+    "    eventList=[\n",
+    "        {\n",
+    "            'eventId': str(uuid.uuid4()),\n",
+    "            'eventType': 'VIEW',\n",
+    "            'itemId': recommended_items[0],  # User clicked the first recommended item\n",
+    "            'sentAt': current_timestamp,\n",
+    "            'recommendationId': recommendation_id  # This creates implicit impressions\n",
+    "        }\n",
+    "    ]\n",
+    ")\n",
+    "\n",
+    "print(\"Sent event with implicit impressions (recommendationId)\")\n",
+    "\n",
+    "# Method 2: Using explicit impressions\n",
+    "response_explicit = personalize_events.put_events(\n",
+    "    trackingId=tracking_id,\n",
+    "    userId=sample_user,\n",
+    "    sessionId='session_with_impressions_2',\n",
+    "    eventList=[\n",
+    "        {\n",
+    "            'eventId': str(uuid.uuid4()),\n",
+    "            'eventType': 'VIEW',\n",
+    "            'itemId': recommended_items[1],  # User clicked the second item\n",
+    "            'sentAt': current_timestamp + 60,\n",
+    "            'impression': recommended_items[2:7]  # Items 2-6 were shown but not clicked\n",
+    "        }\n",
+    "    ]\n",
+    ")\n",
+    "\n",
+    "print(\"Sent event with explicit impressions\")\n",
+    "\n",
+    "# Send a few more events with impressions to have more data\n",
+    "for i in range(3):\n",
+    "    response = personalize_events.put_events(\n",
+    "        trackingId=tracking_id,\n",
+    "        userId=sample_user,\n",
+    "        sessionId=f'session_impressions_{i+3}',\n",
+    "        eventList=[\n",
+    "            {\n",
+    "                'eventId': str(uuid.uuid4()),\n",
+    "                'eventType': 'VIEW',\n",
+    "                'itemId': recommended_items[i+2],\n",
+    "                'sentAt': current_timestamp + (i+2)*60,\n",
+    "                'impression': recommended_items[i+5:i+10] if i+10 <= len(recommended_items) else recommended_items[i+5:]\n",
+    "            }\n",
+    "        ]\n",
+    "    )\n",
+    "    \n",
+    "print(\"Sent additional events with explicit impressions\")"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 8,
+   "id": "24b364fd-b7cc-4e64-91fb-7b1e69112982",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "Top 5 Recommendations with Confidence Scores (After Impressions):\n",
+      "1. Item ID: 2277184202014276839, Confidence Score: 0.286311\n",
+      "2. Item ID: 6244532954645766056, Confidence Score: 0.181976\n",
+      "3. Item ID: 9213260650272029784, Confidence Score: 0.113482\n",
+      "4. Item ID: -6872546942144599345, Confidence Score: 0.105625\n",
+      "5. Item ID: -5160830061297425098, Confidence Score: 0.087928\n"
+     ]
+    }
+   ],
+   "source": [
+    "# Get new recommendations to see if there's any immediate change\n",
+    "get_recommendations_after_impressions = personalize_runtime.get_recommendations(\n",
+    "    campaignArn=workshop_userpersonalization_campaign_arn,\n",
+    "    userId=sample_user,\n",
+    "    numResults=5,\n",
+    "    filterArn=genre_filter_arn,\n",
+    "    filterValues={\"CUTOFF\": \"\\\"0\\\"\", \"GENRELIST\": \"\\\"tech\\\",\\\"non tech\\\",\\\"cloud provider news\\\",\\\"crypto currency\\\"\"},\n",
+    "    metadataColumns={\"ITEMS\": [\"training_text\"]}\n",
+    ")\n",
+    "\n",
+    "recommendations_after_df = pd.DataFrame.from_records(get_recommendations_after_impressions['itemList'])\n",
+    "\n",
+    "print(\"Top 5 Recommendations with Confidence Scores (After Impressions):\")\n",
+    "for i, rec in enumerate(recommendations_after_df.itertuples(), 1):\n",
+    "    print(f\"{i}. Item ID: {rec.itemId}, Confidence Score: {rec.score:.6f}\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "eb543b53-7b11-4fe5-8ed3-c014bbf2c479",
+   "metadata": {},
+   "source": [
+    "# References:\n",
+    "https://docs.aws.amazon.com/personalize/latest/dg/interactions-datasets.html#interactions-impressions-data\n",
+    "\n",
+    "https://docs.aws.amazon.com/personalize/latest/dg/use-case-recipe-features.html#about-exploration\n",
+    "\n",
+    "https://docs.aws.amazon.com/personalize/latest/dg/putevents-including-impressions-data.html"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "conda_python3",
+   "language": "python",
+   "name": "conda_python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "file_extension": ".py",
+   "mimetype": "text/x-python",
+   "name": "python",
+   "nbconvert_exporter": "python",
+   "pygments_lexer": "ipython3",
+   "version": "3.10.18"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
